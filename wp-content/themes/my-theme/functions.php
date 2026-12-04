@@ -3285,7 +3285,7 @@ function mytheme_export_trip_inquiries() {
         fprintf( $out, chr(0xEF) . chr(0xBB) . chr(0xBF) ); // UTF-8 BOM for Excel
         fputcsv( $out, $headers );
         foreach ( $rows as $row ) {
-            fputcsv( $out, $row );
+            fputcsv( $out, array_map( 'tw_csv_cell', $row ) );
         }
         fclose( $out );
         exit;
@@ -3571,6 +3571,71 @@ function mytheme_render_inquiries_page() {
 // ============================================================
 // ADMIN: Enquiries list (package / itinerary / destination)
 // ============================================================
+// ============================================================
+// ADMIN: CSV export (Enquiries, Newsletter; Trip Inquiries uses the cell filter)
+// ============================================================
+function tw_enquiry_type_labels() {
+    return array('package' => 'Package', 'itinerary' => 'Itinerary', 'destination' => 'Destination', 'group_trip' => 'Group Trip', 'corporate_trip' => 'Corporate Trip', 'event' => 'Event', 'popup' => 'Website Popup');
+}
+
+// Cells come from public forms, so stop spreadsheets running them as formulas.
+function tw_csv_cell($value) {
+    $value = (string) $value;
+    // Phone numbers: a leading tab stops Excel showing +919876543210 as 9.19877E+11.
+    if (preg_match('/^\+?[0-9 ()\-]+$/', $value) && preg_match_all('/[0-9]/', $value) >= 10) {
+        return "\t" . $value;
+    }
+    return preg_match('/^[=+\-@\t\r]/', $value) ? "'" . $value : $value;
+}
+
+function tw_export_url($what, $type = '') {
+    $args = array_filter(array('action' => 'tw_export_csv', 'what' => $what, 'enquiry_type' => $type));
+    return wp_nonce_url(add_query_arg($args, admin_url('admin-post.php')), 'tw_export_csv');
+}
+
+add_action('admin_post_tw_export_csv', function () {
+    if (!current_user_can('manage_options')) {
+        wp_die(esc_html__('Forbidden', 'mytheme'), '', array('response' => 403));
+    }
+    check_admin_referer('tw_export_csv');
+    global $wpdb;
+    $what = isset($_GET['what']) ? sanitize_key($_GET['what']) : '';
+    $rows = array();
+
+    if ($what === 'newsletter') {
+        $headers = array('Email', 'Subscribed');
+        foreach ($wpdb->get_results('SELECT * FROM ' . mytheme_newsletter_table_name() . ' ORDER BY created_at DESC') as $r) {
+            $rows[] = array($r->email, $r->created_at);
+        }
+    } elseif ($what === 'enquiries') {
+        $labels = tw_enquiry_type_labels();
+        $type   = isset($_GET['enquiry_type']) ? sanitize_key($_GET['enquiry_type']) : '';
+        $sql    = 'SELECT * FROM ' . mytheme_enquiries_table_name();
+        if (isset($labels[$type])) {
+            $sql  = $wpdb->prepare($sql . ' WHERE enquiry_type = %s', $type);
+            $what = 'enquiries-' . $type;
+        }
+        $headers = array('ID', 'Type', 'Name', 'Phone', 'Email', 'Reference', 'Reference Link', 'Travel Date', 'Adults', 'Budget', 'Message', 'Status', 'Submitted');
+        foreach ($wpdb->get_results($sql . ' ORDER BY created_at DESC') as $r) {
+            $rows[] = array($r->id, isset($labels[$r->enquiry_type]) ? $labels[$r->enquiry_type] : $r->enquiry_type, $r->name, $r->phone, $r->email, $r->ref_title, $r->ref_url, $r->travel_date, $r->adults, $r->budget, $r->message, $r->status, $r->created_at);
+        }
+    } else {
+        wp_die(esc_html__('Unknown export.', 'mytheme'), '', array('response' => 400));
+    }
+
+    nocache_headers();
+    header('Content-Type: text/csv; charset=UTF-8');
+    header('Content-Disposition: attachment; filename="1tripwiser-' . $what . '-' . current_time('Y-m-d') . '.csv"');
+    $out = fopen('php://output', 'w');
+    fwrite($out, "\xEF\xBB\xBF"); // UTF-8 BOM for Excel
+    fputcsv($out, $headers, ',', '"', '');
+    foreach ($rows as $row) {
+        fputcsv($out, array_map('tw_csv_cell', $row), ',', '"', '');
+    }
+    fclose($out);
+    exit;
+});
+
 function mytheme_render_enquiries_page() {
     global $wpdb;
     $table = mytheme_enquiries_table_name();
@@ -3594,13 +3659,14 @@ function mytheme_render_enquiries_page() {
     $rows_args = array_merge($args, array($per_page, $offset));
     $rows = $wpdb->get_results($wpdb->prepare($rows_sql, $rows_args));
 
-    $type_labels = array('package' => 'Package', 'itinerary' => 'Itinerary', 'destination' => 'Destination', 'group_trip' => 'Group Trip', 'corporate_trip' => 'Corporate Trip', 'event' => 'Event', 'popup' => 'Website Popup');
+    $type_labels = tw_enquiry_type_labels();
     $base_url = admin_url('admin.php?page=tw-enquiries');
     ?>
     <div class="wrap">
         <h1 style="display:flex;align-items:center;gap:16px;flex-wrap:wrap">
             <?php esc_html_e('Enquiries', 'mytheme'); ?>
             <span style="font-size:14px;font-weight:normal;color:#666;"><?php echo esc_html($total); ?> total</span>
+            <a class="button button-primary" href="<?php echo esc_url(tw_export_url('enquiries', $type_filter)); ?>"><?php esc_html_e('Export CSV', 'mytheme'); ?></a>
         </h1>
         <ul class="subsubsub">
             <li><a href="<?php echo esc_url($base_url); ?>" class="<?php echo $type_filter === '' ? 'current' : ''; ?>">All</a> |</li>
@@ -3691,6 +3757,7 @@ function mytheme_render_newsletter_page() {
         <h1 style="display:flex;align-items:center;gap:16px;flex-wrap:wrap">
             <?php esc_html_e('Newsletter Subscribers', 'mytheme'); ?>
             <span style="font-size:14px;font-weight:normal;color:#666;"><?php echo esc_html($total); ?> total</span>
+            <a class="button button-primary" href="<?php echo esc_url(tw_export_url('newsletter')); ?>"><?php esc_html_e('Export CSV', 'mytheme'); ?></a>
         </h1>
         <table class="wp-list-table widefat fixed striped" style="margin-top:12px">
             <thead>
